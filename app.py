@@ -21,6 +21,7 @@ import csv as csv_module
 import os
 import io
 import openpyxl
+import time
 from collections import Counter
 
 # Streamlit Community Cloud corre los servidores en UTC -- sin esto,
@@ -568,6 +569,31 @@ def ensure_dest_headers():
         ws.batch_clear([_DEST_HEADER_CLEAR_RANGE])
         ws.update("A1", [DEST_HEADERS])
     return True
+
+
+def _con_reintentos(fn, *args, intentos=3, espera_inicial=1.5, **kwargs):
+    """Ejecuta `fn` reintentando hasta `intentos` veces (con espera
+    creciente entre cada uno) antes de darse por vencido. Se usa para el
+    guardado del pedido en la hoja de destino -- la escritura mas critica
+    de toda la app -- porque antes un error transitorio de la API de
+    Google (ya se vio un caso similar con el warning de "base de clientes
+    activos", 2026-11-05) hacia que el pedido se perdiera directo en el
+    primer intento fallido, sin ninguna segunda oportunidad. Agregado
+    2026-11-27 a raiz de un reporte de pedidos que no llegaban a la hoja.
+    Cada intento fallido se imprime a los logs del hosting (Render:
+    pestaña "Logs") para poder diagnosticar la causa real si se repite."""
+    ultimo_error = None
+    for intento in range(1, intentos + 1):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as e:
+            ultimo_error = e
+            print(
+                f"[reintento {intento}/{intentos}] {fn.__name__} fallo: {e!r}"
+            )
+            if intento < intentos:
+                time.sleep(espera_inicial * (2 ** (intento - 1)))
+    raise ultimo_error
 
 
 def append_order_to_sheet(
@@ -1134,7 +1160,8 @@ with tab_pedido:
                 st.stop()
             codigo_pedido = f"{datetime.now():%y%m%d}-{uuid.uuid4().hex[:5].upper()}"
             try:
-                append_order_to_sheet(
+                _con_reintentos(
+                    append_order_to_sheet,
                     codigo_pedido=codigo_pedido,
                     fecha_solicitud=data["fecha_solicitud"],
                     fecha_despacho=data["fecha_despacho"],
@@ -1150,7 +1177,24 @@ with tab_pedido:
                 st.session_state.step = "done"
                 st.rerun()
             except Exception as e:
-                st.error(f"No se pudo enviar el pedido: {e}")
+                # Se agoto los reintentos -- este si es un pedido realmente
+                # perdido. Se imprime TODO el contexto a los logs (codigo,
+                # cliente, items) para poder reconstruirlo a mano si hace
+                # falta, y se le pide explicitamente al punto que no asuma
+                # que quedo guardado.
+                print(
+                    f"[PEDIDO PERDIDO] codigo={codigo_pedido} "
+                    f"cliente={data['cliente']!r} "
+                    f"items={st.session_state.cart!r} error={e!r}"
+                )
+                st.error(
+                    f"⚠️ No se pudo enviar el pedido (codigo de referencia: "
+                    f"{codigo_pedido}). **No quedo guardado.** Por favor "
+                    "espera un momento e intenta de nuevo con el boton "
+                    "'Confirmar y enviar pedido'. Si te vuelve a fallar, "
+                    "avisale directamente a Nutrienti con este codigo de "
+                    "referencia."
+                )
 
     # ----------------------------------------------------------------------
     # PASO 3: confirmacion final
