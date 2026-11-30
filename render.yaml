@@ -34,6 +34,19 @@
 # ya actualizado -- al reves (cambiar aca primero y subir) hay riesgo de
 # que Render interprete el nombre nuevo como un servicio distinto, en vez
 # de renombrar el que ya esta corriendo.
+#
+# PYTHONUNBUFFERED=1 (2026-11-30): sin esto, los `print()` del codigo
+# (incluido el log `[PEDIDO PERDIDO]` para diagnosticar pedidos que no se
+# guardan) quedaban atrapados en el buffer de salida de Python y NUNCA
+# llegaban a verse en Render -> Logs. Ver doc del proyecto para el detalle
+# completo de esta investigacion.
+#
+# MIGRACION A SUPABASE (2026-11-30): el formulario ya no escribe directo
+# en Google Sheets (ver `sync_to_sheets.py` mas abajo, servicio aparte
+# tipo "cron" que copia los pedidos de Supabase hacia la hoja cada cierto
+# tiempo). El servicio web de abajo sigue necesitando el Secret File
+# `secrets.toml` de siempre, pero ahora con una seccion `[supabase]`
+# agregada (url + key) ademas de `[gcp_oauth]`.
 
 services:
   - type: web
@@ -52,3 +65,26 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
+      - key: PYTHONUNBUFFERED
+        value: "1"
+
+  # Job aparte que sincroniza Supabase -> Google Sheets. No sirve trafico
+  # web, solo corre `sync_to_sheets.py` segun el `schedule` de abajo y
+  # termina. IMPORTANTE: este servicio necesita SU PROPIO Secret File
+  # `secrets.toml` (mismo contenido que el del servicio web de arriba,
+  # con [gcp_oauth] y [supabase]) -- los Secret Files son por servicio,
+  # Render no los comparte automaticamente entre servicios.
+  - type: cron
+    name: cosechanutrienti-pedidos-sync
+    runtime: python
+    plan: starter
+    region: oregon
+    branch: main
+    schedule: "*/15 * * * *"
+    buildCommand: pip install -r requirements.txt
+    startCommand: mkdir -p .streamlit && cp /etc/secrets/secrets.toml .streamlit/secrets.toml && python sync_to_sheets.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: PYTHONUNBUFFERED
+        value: "1"
