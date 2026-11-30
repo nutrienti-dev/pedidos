@@ -1159,6 +1159,15 @@ with tab_pedido:
                 )
                 st.stop()
             codigo_pedido = f"{datetime.now():%y%m%d}-{uuid.uuid4().hex[:5].upper()}"
+            # Log de inicio: queda constancia de que el servidor SI llego a
+            # intentar este guardado (util para distinguir un fallo real de
+            # guardado de un caso donde el navegador del punto muestra la
+            # pantalla de exito sin que el servidor haya corrido este bloque
+            # -- p.ej. por una reconexion de WebSocket a mitad de la accion).
+            print(
+                f"[PEDIDO INICIO] codigo={codigo_pedido} "
+                f"cliente={data['cliente']!r} items={len(st.session_state.cart)}"
+            )
             try:
                 _con_reintentos(
                     append_order_to_sheet,
@@ -1172,6 +1181,7 @@ with tab_pedido:
                     razon_social=data.get("razon_social", ""),
                     nit=data.get("nit", ""),
                 )
+                print(f"[PEDIDO OK] codigo={codigo_pedido} cliente={data['cliente']!r}")
                 load_pedidos_rows.clear()
                 st.session_state.last_codigo_pedido = codigo_pedido
                 st.session_state.step = "done"
