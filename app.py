@@ -23,6 +23,7 @@ import io
 import openpyxl
 import time
 from collections import Counter
+from supabase import create_client as _create_supabase_client
 
 # Streamlit Community Cloud corre los servidores en UTC -- sin esto,
 # "Fecha y Hora de Registro" quedaria con la hora de UTC en vez de la hora
@@ -209,6 +210,17 @@ def get_gspread_client():
         return gspread.authorize(creds)
 
     return None
+
+
+@st.cache_resource(show_spinner=False)
+def get_supabase_client():
+    """Cliente de Supabase -- fuente de verdad de los pedidos desde
+    2026-11-30 (ver seccion de migracion en el doc del proyecto). Usa la
+    Secret key (no la Publishable), porque la app entera corre del lado
+    del servidor y necesita poder leer/escribir sin restricciones de
+    Row Level Security."""
+    cfg = st.secrets["supabase"]
+    return _create_supabase_client(cfg["url"], cfg["key"])
 
 
 @st.cache_resource(show_spinner=False)
@@ -607,39 +619,49 @@ def append_order_to_sheet(
     razon_social="",
     nit="",
 ):
-    gc = get_gspread_client()
-    sh = gc.open_by_key(DEST_SHEET_ID)
-    ws = sh.sheet1
+    """Guarda el pedido en Supabase (fuente de verdad desde 2026-11-30).
+
+    El nombre de la funcion se mantiene igual (en vez de renombrarla) a
+    proposito: la llama `_con_reintentos` desde el handler de confirmar
+    pedido, y mantener el nombre evita tener que tocar esa parte. Ya NO
+    escribe directo a Google Sheets -- eso lo hace por separado el job
+    `sync_to_sheets.py` (Render Cron Job), que copia lo nuevo hacia la
+    hoja cada cierto tiempo. Ver seccion de migracion a Supabase en el
+    doc del proyecto para el porque de este cambio (la escritura directa
+    a Sheets fallaba de forma intermitente y, durante dias, hasta total,
+    sin dejar rastro aprovechable).
+    """
+    sb = get_supabase_client()
     # Momento real en que se confirmo el pedido en el sistema (hora de
     # Colombia, no la del selector de fecha de "Fecha Solicitud", que no
     # tiene hora) -- pedido explicito del cliente, 2026-10-26. Una sola
     # marca de tiempo para todas las filas de este pedido.
-    fecha_hora_registro = datetime.now(BOGOTA_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    fecha_hora_registro = datetime.now(BOGOTA_TZ).isoformat()
     rows = []
     for it in items:
         rows.append(
-            [
-                fecha_solicitud.strftime("%Y-%m-%d"),
-                fecha_despacho.strftime("%Y-%m-%d"),
-                cliente,
-                cliente_sugerido,
-                similitud,
-                it["producto"],
-                it["unidad"],
-                it["cantidad"],
-                codigo_pedido,
-                ESTADO_PENDIENTE,
-                "",
-                "",
-                razon_social,
-                nit,
-                it.get("codigo", ""),
-                fecha_hora_registro,
-            ]
+            {
+                "codigo_pedido": codigo_pedido,
+                "fecha_solicitud": fecha_solicitud.strftime("%Y-%m-%d"),
+                "fecha_despacho": fecha_despacho.strftime("%Y-%m-%d"),
+                "cliente_texto": cliente,
+                "cliente_sugerido": cliente_sugerido,
+                "similitud": similitud,
+                "producto": it["producto"],
+                "unidad": it["unidad"],
+                "cantidad": it["cantidad"],
+                "codigo_producto": it.get("codigo", ""),
+                "estado": ESTADO_PENDIENTE,
+                "razon_social": razon_social,
+                "nit": nit,
+                "fecha_hora_registro": fecha_hora_registro,
+            }
         )
-    # append_rows uses the Sheets API's append endpoint, which is safe for
-    # concurrent submissions from multiple clients (no manual row-index math).
-    ws.append_rows(rows, value_input_option="USER_ENTERED")
+    # .insert() de Supabase es una sola llamada HTTP a Postgres -- no
+    # depende de la cuota compartida de la API de Google ni de un token
+    # OAuth que pueda expirar, que fueron las dos causas sospechosas de
+    # los fallos de guardado directo a Sheets.
+    sb.table("pedidos").insert(rows).execute()
 
 
 # --------------------------------------------------------------------------
@@ -652,78 +674,79 @@ def append_order_to_sheet(
 # Recepcion, Observaciones).
 # --------------------------------------------------------------------------
 @st.cache_data(ttl=15, show_spinner=False)
-def load_pedidos_rows():
-    """Lee todas las filas de la hoja de destino. TTL corto (15s, no 300
-    como clientes/productos) porque el estado cambia con cada confirmacion
-    y varias personas pueden estar consultando a la vez."""
-    gc = get_gspread_client()
-    sh = gc.open_by_key(DEST_SHEET_ID)
-    ws = sh.sheet1
-    return ws.get_all_records()
+def _pedidos_pendientes_rows(cliente_sugerido):
+    """Lee de Supabase (fuente de verdad desde 2026-11-30) las filas en
+    Estado=Pendiente de un cliente puntual. TTL corto (15s) porque el
+    estado cambia con cada confirmacion y varias personas pueden estar
+    consultando a la vez. Antes esto leia la hoja de Google Sheets
+    completa (`load_pedidos_rows`); ahora es una consulta indexada en
+    Supabase, mucho mas rapida y sin depender de la API de Google."""
+    sb = get_supabase_client()
+    resp = (
+        sb.table("pedidos")
+        .select("codigo_pedido, fecha_solicitud, fecha_despacho, producto, unidad, cantidad")
+        .ilike("cliente_sugerido", cliente_sugerido)
+        .eq("estado", ESTADO_PENDIENTE)
+        .execute()
+    )
+    return resp.data
 
 
 def pedidos_pendientes_para(cliente_sugerido):
     """Devuelve un dict {codigo_pedido: {fecha_solicitud, fecha_despacho,
     items: [...]}} con los pedidos en Estado=Pendiente de ese cliente
-    (comparando contra la columna "Cliente (sugerencia automatica)", que es
-    la version canonica guardada en el pedido, no el texto libre)."""
-    objetivo = (cliente_sugerido or "").strip().lower()
+    (comparando contra "cliente_sugerido", la version canonica guardada en
+    el pedido, no el texto libre)."""
+    objetivo = (cliente_sugerido or "").strip()
     if not objetivo:
         return {}
     pedidos = {}
-    for r in load_pedidos_rows():
-        if str(r.get("Cliente (sugerencia automatica)", "")).strip().lower() != objetivo:
-            continue
-        if str(r.get("Estado", "")).strip().lower() != ESTADO_PENDIENTE.lower():
-            continue
-        codigo = str(r.get("Codigo Pedido", "")).strip()
+    for r in _pedidos_pendientes_rows(objetivo):
+        codigo = str(r.get("codigo_pedido", "")).strip()
         if not codigo:
             continue
         pedido = pedidos.setdefault(
             codigo,
             {
-                "fecha_solicitud": r.get("Fecha Solicitud", ""),
-                "fecha_despacho": r.get("Fecha Despacho Deseada", ""),
+                "fecha_solicitud": r.get("fecha_solicitud", ""),
+                "fecha_despacho": r.get("fecha_despacho", ""),
                 "items": [],
             },
         )
         pedido["items"].append(
             {
-                "producto": r.get("Producto", ""),
-                "unidad": r.get("Unidad", ""),
-                "cantidad": r.get("Cantidad", ""),
+                "producto": r.get("producto", ""),
+                "unidad": r.get("unidad", ""),
+                "cantidad": r.get("cantidad", ""),
             }
         )
     return pedidos
 
 
 def marcar_pedido_recibido(codigo_pedido, observaciones):
-    """Actualiza Estado/Fecha Recepcion/Observaciones en todas las filas
-    que compartan codigo_pedido. Devuelve cuantas filas se actualizaron."""
-    gc = get_gspread_client()
-    sh = gc.open_by_key(DEST_SHEET_ID)
-    ws = sh.sheet1
-    headers = ws.row_values(1)
-    col_codigo = headers.index("Codigo Pedido") + 1
-    col_estado = headers.index("Estado") + 1
-    col_fecha_recepcion = headers.index("Fecha Recepcion") + 1
-    col_obs = headers.index("Observaciones") + 1
-
-    cells = ws.findall(codigo_pedido, in_column=col_codigo)
-    if not cells:
-        return 0
-
-    fecha_hora = datetime.now().strftime("%Y-%m-%d %H:%M")
-    updates = []
-    for cell in cells:
-        updates.append({"range": rowcol_to_a1(cell.row, col_estado), "values": [[ESTADO_RECIBIDO]]})
-        updates.append(
-            {"range": rowcol_to_a1(cell.row, col_fecha_recepcion), "values": [[fecha_hora]]}
+    """Actualiza Estado/Fecha Recepcion/Observaciones en Supabase para
+    todas las filas que compartan codigo_pedido. Devuelve cuantas filas
+    se actualizaron. Tambien marca `estado_actualizado_en_sheets = False`
+    para que el job de sincronizacion (`sync_to_sheets.py`) sepa que debe
+    reflejar este cambio en la hoja de Google Sheets en su proxima
+    corrida -- la hoja ya no se actualiza en vivo desde aqui."""
+    sb = get_supabase_client()
+    fecha_hora = datetime.now(BOGOTA_TZ).strftime("%Y-%m-%d %H:%M")
+    resp = (
+        sb.table("pedidos")
+        .update(
+            {
+                "estado": ESTADO_RECIBIDO,
+                "fecha_recepcion": fecha_hora,
+                "observaciones": observaciones or "",
+                "estado_actualizado_en_sheets": False,
+            }
         )
-        updates.append({"range": rowcol_to_a1(cell.row, col_obs), "values": [[observaciones or ""]]})
-    ws.batch_update(updates, value_input_option="USER_ENTERED")
-    load_pedidos_rows.clear()
-    return len(cells)
+        .eq("codigo_pedido", codigo_pedido)
+        .execute()
+    )
+    _pedidos_pendientes_rows.clear()
+    return len(resp.data)
 
 
 # --------------------------------------------------------------------------
@@ -964,7 +987,10 @@ if gc is None:
 try:
     clients = load_clients()
     products = load_products()
-    ensure_dest_headers()
+    # Desde 2026-11-30 ya no se asegura el encabezado de la hoja de
+    # destino aqui -- la app ya no escribe esa hoja directamente (ver
+    # append_order_to_sheet/marcar_pedido_recibido). Esa responsabilidad
+    # pasa a sync_to_sheets.py, que corre aparte como Render Cron Job.
 except Exception as e:
     st.error(f"No se pudo conectar con Google Sheets: {e}")
     st.stop()
@@ -1182,7 +1208,7 @@ with tab_pedido:
                     nit=data.get("nit", ""),
                 )
                 print(f"[PEDIDO OK] codigo={codigo_pedido} cliente={data['cliente']!r}")
-                load_pedidos_rows.clear()
+                _pedidos_pendientes_rows.clear()
                 st.session_state.last_codigo_pedido = codigo_pedido
                 st.session_state.step = "done"
                 st.rerun()
