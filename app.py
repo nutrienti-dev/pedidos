@@ -750,6 +750,128 @@ def marcar_pedido_recibido(codigo_pedido, observaciones):
 
 
 # --------------------------------------------------------------------------
+# Confirmacion del pedido por parte de la empresa (panel admin con PIN)
+#
+# Agregado 2026-12-01: algunos clientes reclamaron que la pantalla de exito
+# al enviar un pedido no garantiza nada por si sola (ya paso que un pedido
+# mostro "exito" y no quedo bien registrado -- ver investigacion 2026-11-28/30
+# en el doc del proyecto). En vez de confiar solo en esa pantalla, una
+# persona de Nutrienti revisa aca, en vivo contra Supabase (sin esperar los
+# 15 min del sync a Sheets), que el pedido si llego al sistema, y recien ahi
+# el punto puede ver -- en la pestaña "Verificación de Pedido" -- que su
+# pedido quedo confirmado. Es independiente del campo `estado`
+# (Pendiente/Recibido, que sigue siendo sobre la entrega fisica): un pedido
+# puede estar confirmado por la empresa y seguir Pendiente de entrega al
+# mismo tiempo.
+# --------------------------------------------------------------------------
+@st.cache_data(ttl=15, show_spinner=False)
+def _pedidos_sin_confirmar_rows():
+    """Filas de Supabase con confirmado_empresa = false, para el panel
+    admin. TTL corto porque varias personas de Nutrienti pueden estar
+    revisando a la vez."""
+    sb = get_supabase_client()
+    resp = (
+        sb.table("pedidos")
+        .select(
+            "codigo_pedido, cliente_texto, cliente_sugerido, fecha_solicitud, "
+            "fecha_despacho, producto, unidad, cantidad, fecha_hora_registro, "
+            "razon_social, nit"
+        )
+        .eq("confirmado_empresa", False)
+        .order("fecha_hora_registro")
+        .execute()
+    )
+    return resp.data
+
+
+def pedidos_sin_confirmar():
+    """Agrupa por codigo_pedido las filas sin confirmar, de mas viejo a
+    mas nuevo (FIFO, para que el panel se procese en orden de llegada).
+    Devuelve una lista de (codigo_pedido, info) en vez de un dict, para
+    conservar ese orden."""
+    pedidos = {}
+    orden = []
+    for r in _pedidos_sin_confirmar_rows():
+        codigo = str(r.get("codigo_pedido", "")).strip()
+        if not codigo:
+            continue
+        if codigo not in pedidos:
+            pedidos[codigo] = {
+                "cliente_texto": r.get("cliente_texto", ""),
+                "cliente_sugerido": r.get("cliente_sugerido", ""),
+                "fecha_solicitud": r.get("fecha_solicitud", ""),
+                "fecha_despacho": r.get("fecha_despacho", ""),
+                "fecha_hora_registro": r.get("fecha_hora_registro", ""),
+                "razon_social": r.get("razon_social", ""),
+                "nit": r.get("nit", ""),
+                "items": [],
+            }
+            orden.append(codigo)
+        pedidos[codigo]["items"].append(
+            {
+                "producto": r.get("producto", ""),
+                "unidad": r.get("unidad", ""),
+                "cantidad": r.get("cantidad", ""),
+            }
+        )
+    return [(c, pedidos[c]) for c in orden]
+
+
+def confirmar_pedido_empresa(codigo_pedido):
+    """Marca confirmado_empresa = true para todas las filas de ese pedido.
+    A partir de aca el punto ya puede verlo confirmado en la pestaña
+    'Verificación de Pedido'."""
+    sb = get_supabase_client()
+    resp = (
+        sb.table("pedidos")
+        .update({"confirmado_empresa": True})
+        .eq("codigo_pedido", codigo_pedido)
+        .execute()
+    )
+    _pedidos_sin_confirmar_rows.clear()
+    _confirmacion_pedidos_rows.clear()
+    return len(resp.data)
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _confirmacion_pedidos_rows(cliente_sugerido):
+    """Pedidos de los ultimos 30 dias de un punto, con su estado de
+    confirmacion por parte de la empresa -- para la pestaña publica
+    'Verificación de Pedido'."""
+    sb = get_supabase_client()
+    desde = (date.today() - timedelta(days=30)).strftime("%Y-%m-%d")
+    resp = (
+        sb.table("pedidos")
+        .select("codigo_pedido, fecha_solicitud, confirmado_empresa, fecha_hora_registro")
+        .ilike("cliente_sugerido", cliente_sugerido)
+        .gte("fecha_solicitud", desde)
+        .execute()
+    )
+    return resp.data
+
+
+def confirmaciones_para(cliente_sugerido):
+    """Devuelve una lista de (codigo_pedido, {fecha_solicitud, confirmado})
+    para ese punto, de mas reciente a mas viejo. Como todas las filas de un
+    mismo codigo_pedido comparten el mismo confirmado_empresa (se marca de
+    una sola vez), basta con quedarse con el ultimo valor visto por codigo."""
+    objetivo = (cliente_sugerido or "").strip()
+    if not objetivo:
+        return []
+    pedidos = {}
+    for r in _confirmacion_pedidos_rows(objetivo):
+        codigo = str(r.get("codigo_pedido", "")).strip()
+        if not codigo:
+            continue
+        pedidos[codigo] = {
+            "fecha_solicitud": r.get("fecha_solicitud", ""),
+            "confirmado": bool(r.get("confirmado_empresa")),
+            "fecha_hora_registro": r.get("fecha_hora_registro", ""),
+        }
+    return sorted(pedidos.items(), key=lambda kv: kv[1]["fecha_hora_registro"], reverse=True)
+
+
+# --------------------------------------------------------------------------
 # Matriz de precios por cliente (admin, en pausa)
 #
 # "precios_por_cliente.csv" contiene precios REALES conocidos por cliente,
@@ -1041,7 +1163,9 @@ product_names = [p["producto"] for p in products]
 product_by_name = {p["producto"]: p for p in products}
 
 
-tab_pedido, tab_estado = st.tabs(["📦 Hacer Pedido", "✅ Confirmar Recepción"])
+tab_pedido, tab_verificacion, tab_estado = st.tabs(
+    ["📦 Hacer Pedido", "📨 Verificación de Pedido", "✅ Confirmar Recepción"]
+)
 
 # ==========================================================================
 # TAB 1: Hacer pedido
@@ -1240,8 +1364,10 @@ with tab_pedido:
         if st.session_state.last_codigo_pedido:
             st.write(f"Codigo de tu pedido: **{st.session_state.last_codigo_pedido}**")
         st.write(
-            "Nuestro equipo se pondra en contacto para confirmar la entrega. "
-            "Cuando lo recibas, confirma la recepcion en la pestaña **Confirmar Recepción**."
+            "Nuestro equipo va a verificar que el pedido quedo registrado "
+            "correctamente -- puedes revisar ese estado en la pestaña "
+            "**📨 Verificación de Pedido**. Cuando recibas la mercancia, "
+            "confirma la recepcion en la pestaña **Confirmar Recepción**."
         )
 
         if st.button("Hacer otro pedido"):
@@ -1262,7 +1388,45 @@ with tab_pedido:
             st.rerun()
 
 # ==========================================================================
-# TAB 2: Confirmar recepcion ("Mis Pedidos")
+# TAB 2: Verificacion de pedido (confirmacion por parte de la empresa)
+# ==========================================================================
+with tab_verificacion:
+    st.subheader("Verifica si tu pedido ya fue confirmado por Nutrienti")
+    st.caption(
+        "Cuando envias un pedido, nuestro equipo revisa que haya quedado "
+        "registrado correctamente antes de darlo por confirmado. Aca puedes "
+        "ver el estado de tus pedidos de los ultimos 30 dias."
+    )
+    busqueda_verificacion = st.text_input(
+        "Nombre de Punto",
+        placeholder="Escribe el nombre de tu punto...",
+        help="Escribe el nombre tal como lo conoces. No mostramos la lista de otros puntos.",
+        key="busqueda_punto_verificacion",
+    )
+
+    if busqueda_verificacion and busqueda_verificacion.strip():
+        sug_v, sim_v, _fuente_v, _razon_v = resolve_cliente(busqueda_verificacion, clients, nc_rows)
+        if not sug_v or sim_v < 60:
+            st.info("No encontramos un punto que coincida con ese nombre.")
+        else:
+            items_verificacion = confirmaciones_para(sug_v)
+            if not items_verificacion:
+                st.info(f"**{sug_v}** no tiene pedidos registrados en los ultimos 30 dias.")
+            else:
+                st.caption(f"Pedidos de **{sug_v}**:")
+                for codigo, info in items_verificacion:
+                    with st.container(border=True):
+                        c1, c2 = st.columns([3, 2])
+                        c1.markdown(f"**Pedido {codigo}**  \nFecha solicitud: {info['fecha_solicitud']}")
+                        if info["confirmado"]:
+                            c2.success("✅ Confirmado")
+                        else:
+                            c2.warning("⏳ Pendiente de confirmar")
+    else:
+        st.info("Escribe el nombre de tu punto para ver el estado de tus pedidos.")
+
+# ==========================================================================
+# TAB 3: Confirmar recepcion ("Mis Pedidos")
 # ==========================================================================
 with tab_estado:
     st.subheader("Consulta y confirma tus pedidos pendientes")
@@ -1348,3 +1512,57 @@ if _query_params.get("admin") == "matriz":
             "asignar a un cliente exacto (no estan en la matriz, revisar manualmente)"
         ):
             st.dataframe(_unresolved, use_container_width=True)
+
+# --------------------------------------------------------------------------
+# Admin oculto: confirmar pedidos recibidos (panel con PIN).
+# Solo aparece si la URL de la app incluye ?admin=pedidos -- un punto
+# normal nunca ve ni activa esto por accidente. Agregado 2026-12-01, ver
+# seccion "Confirmacion del pedido por parte de la empresa" mas arriba.
+# --------------------------------------------------------------------------
+if _query_params.get("admin") == "pedidos":
+    st.divider()
+    st.subheader("🔒 Panel Nutrienti: confirmar pedidos recibidos")
+
+    PIN_ADMIN_PEDIDOS = "246810"
+    if "pin_pedidos_ok" not in st.session_state:
+        st.session_state.pin_pedidos_ok = False
+
+    if not st.session_state.pin_pedidos_ok:
+        pin_input = st.text_input("PIN", type="password", key="pin_pedidos_input")
+        if st.button("Entrar", key="pin_pedidos_entrar"):
+            if pin_input == PIN_ADMIN_PEDIDOS:
+                st.session_state.pin_pedidos_ok = True
+                st.rerun()
+            else:
+                st.error("PIN incorrecto.")
+    else:
+        st.caption(
+            "Pedidos que llegaron al sistema (Supabase, en vivo -- sin el "
+            "rezago de la hoja de Google Sheets) y que aun no han sido "
+            "confirmados. Al marcar 'Confirmado', el punto podra verlo en su "
+            "pestaña **Verificación de Pedido**."
+        )
+        pendientes_confirmar = pedidos_sin_confirmar()
+        if not pendientes_confirmar:
+            st.success("No hay pedidos pendientes de confirmar. 🎉")
+        else:
+            st.caption(f"{len(pendientes_confirmar)} pedido(s) pendiente(s), del mas viejo al mas nuevo:")
+            for codigo, info in pendientes_confirmar:
+                with st.container(border=True):
+                    nombre_mostrar = info.get("cliente_sugerido") or info.get("cliente_texto") or "(sin nombre)"
+                    st.markdown(f"**Pedido {codigo}** — {nombre_mostrar}")
+                    st.caption(
+                        f"Solicitud: {info['fecha_solicitud']} · Despacho: {info['fecha_despacho']} "
+                        f"· Registrado: {info['fecha_hora_registro']}"
+                    )
+                    if info.get("razon_social"):
+                        st.caption(f"Facturacion: {info['razon_social']} · NIT {info.get('nit') or 'no encontrado'}")
+                    for it in info["items"]:
+                        st.write(f"- {it['producto']}: {it['cantidad']} {it['unidad']}")
+                    if st.button("✅ Marcar confirmado", key=f"confirmar_empresa_{codigo}", type="primary"):
+                        n = confirmar_pedido_empresa(codigo)
+                        if n:
+                            st.success(f"Pedido {codigo} confirmado.")
+                            st.rerun()
+                        else:
+                            st.error("No se pudo confirmar, intenta de nuevo.")
